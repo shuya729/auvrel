@@ -8,7 +8,7 @@ The released Python and TypeScript SDK client-credentials providers do not accep
 | Python | `mcp` 2.3.0 (PyPI) | a hand-written `httpx2.Auth` (about 20 lines) |
 | TypeScript | `@modelcontextprotocol/client` 2.5.0 (npm) | a hand-written `AuthProvider` (about 15 lines) |
 
-Everything below was run on 2026-12-09 (JST) against the auvrel code at commit `98c6974`; the commits after it on `main`, including the one that added this page, change only documentation. Versions actually run: Go 1.27.3, Python 3.13.5, Node.js 24.22.1, and PostgreSQL 17.12, on loopback HTTP. Requirements: Go 1.25 or later (required by go-sdk v1.9.1), Python 3.10 or later (required by `mcp` 2.3.0), Node.js 20 or later (required by the client package), `curl`, `jq`, and PostgreSQL. These minimum versions come from package metadata (go-sdk's `go.mod`, `mcp`'s `requires_python` on PyPI, and the client package's `engines` on npm); they were not run. Other SDK versions are not covered here; see [Other versions](#other-versions).
+Everything below was run on 2026-12-09 (JST) against the auvrel code at commit `98c6974`. The Go route (steps 1, 2, and 3a) was run again on 2026-12-09 (JST) against the code of pull request #6 (commit `3162965`), which adds `delete-client` and `rotate-secret` and changes `init-db`. Versions actually run: Go 1.27.3, Python 3.13.5, Node.js 24.22.1, and PostgreSQL 17.12, on loopback HTTP. Requirements: Go 1.25 or later (required by go-sdk v1.9.1), Python 3.10 or later (required by `mcp` 2.3.0), Node.js 20 or later (required by the client package), `curl`, `jq`, and PostgreSQL (step 1 also needs the client tools `dropdb` and `createdb`, which come with `psql`). These minimum versions come from package metadata (go-sdk's `go.mod`, `mcp`'s `requires_python` on PyPI, and the client package's `engines` on npm); they were not run. Other SDK versions are not covered here; see [Other versions](#other-versions).
 
 ## 1. Start auvrel
 
@@ -16,12 +16,13 @@ From the repository root. The steps create the database `auvrel_mcp` (dropping i
 
 ```sh
 go build -o ./auvrel .
-dropdb --if-exists auvrel_mcp; createdb auvrel_mcp
+dropdb --if-exists auvrel_mcp && createdb auvrel_mcp || echo 'STOP: cannot recreate auvrel_mcp; if demo servers from an earlier run are still running, run kill $(jobs -p) in the shell that started them, then start step 1 again from the repository root'
 export DATABASE_URL='postgres://localhost/auvrel_mcp?sslmode=disable'
 ./auvrel init-db
 export MCP_SECRET=$(./auvrel create-client mcp-server http://127.0.0.1:8000/mcp)
 AGENT_SECRET=$(./auvrel create-client agent mcp)
-[ -n "$MCP_SECRET" ] && [ -n "$AGENT_SECRET" ] || echo 'STOP: a client secret is empty; fix the error above before going on'
+[ -n "$MCP_SECRET" ] && [ -n "$AGENT_SECRET" ] || echo 'STOP: a client secret is empty; read the error above, and if demo servers from an earlier run are still running, run kill $(jobs -p) in the shell that started them, then start step 1 again from the repository root'
+curl -fs -o /dev/null http://127.0.0.1:8080/.well-known/oauth-authorization-server && echo 'STOP: a server from an earlier run is still answering on port 8080; run kill $(jobs -p) in the shell that started it'
 ./auvrel serve &
 until curl -fs -o /dev/null http://127.0.0.1:8080/.well-known/oauth-authorization-server; do sleep 0.2; done
 export AUVREL_ISSUER=http://127.0.0.1:8080 MCP_URL=http://127.0.0.1:8000/mcp
@@ -33,7 +34,7 @@ cd ../auvrel-mcp-demo
 
 If your PostgreSQL user, host, or port differs from the defaults, set `PGUSER`, `PGHOST`, and `PGPORT` (they apply to `dropdb` and `createdb`), and put the same values in `DATABASE_URL`; with no port in the URL, lib/pq uses 5432 unless `PGPORT` is set (see the README).
 
-To start over, stop the demo servers (`kill %1 %2` in the shell that started them) and go back to the repository root (`cd ../auvrel` from `auvrel-mcp-demo`), then run the steps again; step 1 drops and recreates `auvrel_mcp`. Checked 2026-12-09 in an interactive bash: rerun this way, all three routes succeeded again; `go mod init` in step 3a printed `go.mod already exists` and the Go client still succeeded. If the demo servers are still running, `dropdb` fails with `database "auvrel_mcp" is being accessed by other users` and the `STOP` line appears, but the later commands still run and fail (for example Go: `invalid credentials: ClientSecret is required when using ClientSecretAuth`), so do not continue past a `STOP` line. If you rerun step 1 from `auvrel-mcp-demo` instead of the repository root, `go build` fails (`go.mod file not found`) and the readiness loop in step 1 keeps waiting.
+To start over, stop the demo servers (`kill $(jobs -p)` in the shell that started them) and go back to the repository root (`cd ../auvrel` from `auvrel-mcp-demo`), then run the steps again; step 1 drops and recreates `auvrel_mcp`. Checked 2026-12-09 in an interactive bash: rerun this way, all three routes succeeded again; `go mod init` in step 3a printed `go.mod already exists` and the Go client still succeeded. If the demo servers are still running, `dropdb` fails with `database "auvrel_mcp" is being accessed by other users` and its `STOP` line appears. The later commands still run: `create-client` fails with `duplicate key value violates unique constraint "clients_pkey"`, the `STOP` lines for the empty secret and for port 8080 appear, and the new `auvrel serve` fails with `bind: address already in use`. Do not continue past a `STOP` line: stop the servers as above and start step 1 again from the repository root. If you rerun step 1 from `auvrel-mcp-demo` instead of the repository root, `go build` fails (`go.mod file not found`) and the readiness loop in step 1 keeps waiting.
 
 `mcp-server` is the MCP server's resource client (audience `http://127.0.0.1:8000/mcp`). `agent` is the MCP client, allowed the scope `mcp`. `AUVREL_ISSUER` must equal the `issuer` in `$AUVREL_ISSUER/.well-known/oauth-authorization-server`. The remaining steps run in `auvrel-mcp-demo`, next to the repository, in the same shell.
 
@@ -78,6 +79,7 @@ uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=8000, log_level="w
 ```sh
 python3 -m venv py/.venv
 py/.venv/bin/pip install -q mcp==2.3.0
+curl -fs -o /dev/null http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp && echo 'STOP: a server from an earlier run is still answering on port 8000; run kill $(jobs -p) in the shell that started it'
 py/.venv/bin/python py/server.py &
 until curl -fs -o /dev/null http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp; do sleep 0.2; done
 ```
@@ -254,7 +256,7 @@ OTHER=$(curl -fsS -u "agent:$AGENT_SECRET" --data-urlencode grant_type=client_cr
 curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "Authorization: Bearer $OTHER" "$MCP_URL"
 ```
 
-Both print `401`. The second token is valid but issued for another audience, so auvrel's introspection answers `{"active":false}` to `mcp-server`. Stop the background servers with `kill %1 %2` in the shell that started them, or by process ID.
+Both print `401`. The second token is valid but issued for another audience, so auvrel's introspection answers `{"active":false}` to `mcp-server`. Stop the background servers with `kill $(jobs -p)` in the shell that started them, or by process ID.
 
 ## Verified behavior
 
