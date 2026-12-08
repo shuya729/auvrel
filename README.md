@@ -19,7 +19,7 @@ API_SECRET=$(./auvrel create-client api https://api.example/orders)
 
 Point `DATABASE_URL` at your own PostgreSQL and adjust the host, port, database, and credentials. This example uses host `localhost`, database `auvrel`, and no user or password. With no port in the URL, lib/pq uses its default, 5432, unless `PGPORT` is set.
 
-Run init-db once per empty database. Save each generated secret when you create a client. If the next argument is an absolute `http` or `https` [resource](https://www.rfc-editor.org/rfc/rfc8707) URI with no userinfo, query, or fragment, it is the audience: that client may introspect tokens issued for that exact URI. Arguments after the audience, or every argument when there is no audience, are scopes the client may request. `./auvrel create-client agent mcp` allows `mcp` and registers no resource. A scope cannot contain `://`.
+Run init-db before creating a client. Running it again is safe, including on a database created by an older auvrel; see Operations. Save each generated secret when you create a client. If the next argument is an absolute `http` or `https` [resource](https://www.rfc-editor.org/rfc/rfc8707) URI with no userinfo, query, or fragment, it is the audience: that client may introspect tokens issued for that exact URI. Arguments after the audience, or every argument when there is no audience, are scopes the client may request. `./auvrel create-client agent mcp` allows `mcp` and registers no resource. A scope cannot contain `://`.
 
 ```sh
 curl -fsS http://127.0.0.1:8080/.well-known/oauth-authorization-server
@@ -47,7 +47,23 @@ Omitting `scope` uses a pre-defined default of no scope. The token is issued, an
 
 The protocol references are [client credentials](https://www.rfc-editor.org/rfc/rfc6749#section-4.4), [access token scope](https://www.rfc-editor.org/rfc/rfc6749#section-3.3), [token introspection](https://www.rfc-editor.org/rfc/rfc7662), [resource indicators](https://www.rfc-editor.org/rfc/rfc8707), and [authorization server metadata](https://www.rfc-editor.org/rfc/rfc8414).
 
-The default listener is `127.0.0.1:8080`. Set `LISTEN_ADDR` to change it. The default issuer is that address with an `http` scheme, which is what local metadata advertises. Set `ISSUER` to the public origin (for example `https://auth.example.com`) when a reverse proxy terminates TLS. `ISSUER` must be an absolute `http` or `https` URL with no path, query, or fragment. Use a verified TLS connection for remote PostgreSQL. Expired rows can be pruned with `DELETE FROM access_tokens WHERE expires_at <= now()`.
+The default listener is `127.0.0.1:8080`. Set `LISTEN_ADDR` to change it. The default issuer is that address with an `http` scheme, which is what local metadata advertises. Set `ISSUER` to the public origin (for example `https://auth.example.com`) when a reverse proxy terminates TLS. `ISSUER` must be an absolute `http` or `https` URL with no path, query, or fragment. Use a verified TLS connection for remote PostgreSQL.
+
+## Operations
+
+`init-db` creates the schema. Run it again to upgrade a database created by an older auvrel; it is safe to run more than once. The upgrade adds any missing columns and keeps existing clients and tokens. It runs in one transaction. If the database cannot be upgraded, `init-db` stops with an error and leaves the database unchanged.
+
+A client row from before audiences and scopes were stored has no audience and an empty scope allow-list, the same as `create-client` with no resource and no scopes. That client can still request a token by omitting `scope`. A request that sends `scope` is rejected. A token from before those columns existed has no audience and no scope.
+
+`./auvrel delete-client ID` removes that client. Tokens issued to it are removed with the client, so introspection returns `{"active":false}` for them, including when a resource server asks again. `POST /token` with the deleted client's secret returns 401. An unknown id exits non-zero and changes nothing.
+
+`./auvrel rotate-secret ID` prints a new secret, in the same form as `create-client`, and forgets the old one. Tokens that client already holds are removed. The old secret is no longer trusted, so a token minted with it must not stay active for the rest of the hour. The old secret then receives 401 at `/token`, and the new secret receives a token as usual. Request a new token after rotating. An unknown id exits non-zero and changes nothing.
+
+Expired tokens are already inactive at introspection. Delete the rows with:
+
+```sql
+DELETE FROM access_tokens WHERE expires_at < now();
+```
 
 ## Use with an MCP server
 
@@ -76,7 +92,7 @@ Auvrel omits `authorization_endpoint`. [RFC 8414 §2](https://www.rfc-editor.org
 
 ## Verify
 
-Set `TEST_DATABASE_URL` to a separate empty PostgreSQL database and run `tests/integration.sh`. The script requires Go, Bash, curl, jq, and psql. It exercises client authentication, token issuance, introspection after a server restart, client isolation, expiration, resource-server introspection, audience binding, scope allow-lists, and metadata.
+Set `TEST_DATABASE_URL` to a separate empty PostgreSQL database and run `tests/integration.sh`. The script requires Go, Bash, curl, jq, and psql. It exercises client authentication, token issuance, introspection after a server restart, client isolation, expiration, resource-server introspection, audience binding, scope allow-lists, metadata, client deletion, secret rotation, and upgrading a database created by the original schema.
 
 ## License
 
