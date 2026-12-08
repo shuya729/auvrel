@@ -8,25 +8,32 @@ The released Python and TypeScript SDK client-credentials providers do not accep
 | Python | `mcp` 2.3.0 (PyPI) | a hand-written `httpx2.Auth` (about 20 lines) |
 | TypeScript | `@modelcontextprotocol/client` 2.5.0 (npm) | a hand-written `AuthProvider` (about 15 lines) |
 
-Everything below was run on 2026-12-09 (JST) against auvrel `98c6974`, with Go 1.27.3, Python 3.13.5, Node.js 24.22.1, and PostgreSQL 17.12, on loopback HTTP. Requirements: Go 1.25 or later (required by go-sdk v1.9.1), Python 3.10 or later (required by `mcp` 2.3.0), Node.js 20 or later (required by the client package), `curl`, `jq`, and an empty PostgreSQL database. Other SDK versions are not covered here; see [Other versions](#other-versions).
+Everything below was run on 2026-12-09 (JST) against the auvrel code at commit `98c6974`; the commits after it on `main`, including the one that added this page, change only documentation. Versions actually run: Go 1.27.3, Python 3.13.5, Node.js 24.22.1, and PostgreSQL 17.12, on loopback HTTP. Requirements: Go 1.25 or later (required by go-sdk v1.9.1), Python 3.10 or later (required by `mcp` 2.3.0), Node.js 20 or later (required by the client package), `curl`, `jq`, and PostgreSQL. These minimum versions come from package metadata (go-sdk's `go.mod`, `mcp`'s `requires_python` on PyPI, and the client package's `engines` on npm); they were not run. Other SDK versions are not covered here; see [Other versions](#other-versions).
 
 ## 1. Start auvrel
 
-From the repository root, with `DATABASE_URL` pointing at an empty database (see the README):
+From the repository root. The steps create the database `auvrel_mcp` (dropping it first if it exists) and point `DATABASE_URL` at it:
 
 ```sh
 go build -o ./auvrel .
+dropdb --if-exists auvrel_mcp; createdb auvrel_mcp
 export DATABASE_URL='postgres://localhost/auvrel_mcp?sslmode=disable'
 ./auvrel init-db
 export MCP_SECRET=$(./auvrel create-client mcp-server http://127.0.0.1:8000/mcp)
 AGENT_SECRET=$(./auvrel create-client agent mcp)
+[ -n "$MCP_SECRET" ] && [ -n "$AGENT_SECRET" ] || echo 'STOP: a client secret is empty; fix the error above before going on'
 ./auvrel serve &
+until curl -fs -o /dev/null http://127.0.0.1:8080/.well-known/oauth-authorization-server; do sleep 0.2; done
 export AUVREL_ISSUER=http://127.0.0.1:8080 MCP_URL=http://127.0.0.1:8000/mcp
 export CLIENT_ID=agent CLIENT_SECRET=$AGENT_SECRET
 AUVREL=$PWD/auvrel
 mkdir -p ../auvrel-mcp-demo/go ../auvrel-mcp-demo/py ../auvrel-mcp-demo/ts
 cd ../auvrel-mcp-demo
 ```
+
+If your PostgreSQL user, host, or port differs from the defaults, set `PGUSER`, `PGHOST`, and `PGPORT` (they apply to `dropdb` and `createdb`), and put the same values in `DATABASE_URL`; with no port in the URL, lib/pq uses 5432 unless `PGPORT` is set (see the README).
+
+To start over, stop the demo servers (`kill %1 %2` in the shell that started them) and go back to the repository root (`cd ../auvrel` from `auvrel-mcp-demo`), then run the steps again; step 1 drops and recreates `auvrel_mcp`. Checked 2026-12-09 in an interactive bash: rerun this way, all three routes succeeded again; `go mod init` in step 3a printed `go.mod already exists` and the Go client still succeeded. If the demo servers are still running, `dropdb` fails with `database "auvrel_mcp" is being accessed by other users` and the `STOP` line appears, but the later commands still run and fail (for example Go: `invalid credentials: ClientSecret is required when using ClientSecretAuth`), so do not continue past a `STOP` line. If you rerun step 1 from `auvrel-mcp-demo` instead of the repository root, `go build` fails (`go.mod file not found`) and the readiness loop in step 1 keeps waiting.
 
 `mcp-server` is the MCP server's resource client (audience `http://127.0.0.1:8000/mcp`). `agent` is the MCP client, allowed the scope `mcp`. `AUVREL_ISSUER` must equal the `issuer` in `$AUVREL_ISSUER/.well-known/oauth-authorization-server`. The remaining steps run in `auvrel-mcp-demo`, next to the repository, in the same shell.
 
@@ -72,8 +79,10 @@ uvicorn.run(mcp.streamable_http_app(), host="127.0.0.1", port=8000, log_level="w
 python3 -m venv py/.venv
 py/.venv/bin/pip install -q mcp==2.3.0
 py/.venv/bin/python py/server.py &
-sleep 2
+until curl -fs -o /dev/null http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp; do sleep 0.2; done
 ```
+
+If a readiness loop (here or in step 1) never finishes, press Ctrl-C and check the server's error output.
 
 ## 3a. Go: `ClientCredentialsHandler`
 
@@ -253,11 +262,13 @@ Checked 2026-12-09 (JST) with the test MCP server above. Go: `github.com/modelco
 
 | Case | Go v1.9.1 | Python `mcp` 2.3.0 + `httpx2.Auth` | TypeScript 2.5.0 + `AuthProvider` |
 |---|---|---|---|
-| Client built without the handler or provider (no token) | `401`; `Connect` fails with `Unauthorized` | `401`; the session fails with `MCPError` "Server returned an error response" | `401`; `connect` fails with `SdkHttpError` |
+| Client built without the handler or provider (no token) | `401`; `Connect` fails with `Unauthorized` | `401`; the session fails with `MCPError` "Server returned an error response" (see the note below the table) | `401`; `connect` fails with `SdkHttpError` |
 | Fixed bearer token issued for another audience (`http://127.0.0.1:9000/mcp`) | `401`, same error | `401`, same error | `401`, same error |
 | All rows deleted with `DELETE FROM access_tokens` during a session | next request gets `401`; the handler fetches a new token from auvrel and the call succeeds | next request gets `401`; the provider fetches a new token once and the call succeeds | next request gets `401`; `onUnauthorized()` fetches a new token and the call succeeds |
 
 As written, the Python and TypeScript providers also fetch a new token 30 seconds before `expires_in` runs out (auvrel tokens last one hour). Expiry itself was not waited out in these checks.
+
+On Python `mcp` 2.3.0 (checked 2026-12-09 with Python 3.13.5), the `MCPError` is wrapped in two nested `ExceptionGroup`s (`ExceptionGroup` → `ExceptionGroup` → `MCPError`), so `except MCPError` does not catch it; catch `ExceptionGroup` or inspect its sub-exceptions.
 
 ## Where the secret goes
 
