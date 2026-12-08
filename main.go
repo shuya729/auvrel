@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -64,12 +66,19 @@ func run(args []string) error {
 	case len(args) == 1 && args[0] == "init-db":
 		_, err := db.ExecContext(ctx, schema)
 		return err
-	case len(args) == 2 && args[0] == "create-client" && clientID.MatchString(args[1]):
+	case (len(args) == 2 || len(args) == 3) && args[0] == "create-client" && clientID.MatchString(args[1]):
+		var audience any
+		if len(args) == 3 {
+			if !validResource(args[2]) {
+				return errors.New("RESOURCE must be an absolute http or https URI with no userinfo, query, or fragment")
+			}
+			audience = args[2]
+		}
 		secret, err := credential()
 		if err != nil {
 			return err
 		}
-		if _, err = db.ExecContext(ctx, "INSERT INTO clients VALUES ($1, $2)", args[1], digest(secret)); err != nil {
+		if _, err = db.ExecContext(ctx, "INSERT INTO clients (id, secret_digest, audience) VALUES ($1, $2, $3)", args[1], digest(secret), audience); err != nil {
 			return err
 		}
 		_, err = fmt.Println(secret)
@@ -79,15 +88,72 @@ func run(args []string) error {
 		if addr == "" {
 			addr = "127.0.0.1:8080"
 		}
-		mux := http.NewServeMux()
-		for _, path := range []string{"/token", "/introspect"} {
-			mux.HandleFunc("POST "+path, handler(db))
+		issuer, err := issuerURL(addr)
+		if err != nil {
+			return err
 		}
+		meta := serverMetadata{
+			Issuer:                            issuer,
+			TokenEndpoint:                     issuer + "/token",
+			IntrospectionEndpoint:             issuer + "/introspect",
+			GrantTypesSupported:               []string{"client_credentials"},
+			TokenEndpointAuthMethodsSupported: []string{"client_secret_basic"},
+			IntrospectionEndpointAuthMethodsSupported: []string{"client_secret_basic"},
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /token", handler(db, issuer))
+		mux.HandleFunc("POST /introspect", handler(db, issuer))
+		mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+			reply(w, 200, meta)
+		})
 		server := &http.Server{Addr: addr, Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
 		return server.ListenAndServe()
 	default:
-		return errors.New("usage: auvrel init-db | create-client ID | serve")
+		return errors.New("usage: auvrel init-db | create-client ID [RESOURCE] | serve")
 	}
+}
+
+type serverMetadata struct {
+	Issuer                                    string   `json:"issuer"`
+	TokenEndpoint                             string   `json:"token_endpoint"`
+	IntrospectionEndpoint                     string   `json:"introspection_endpoint"`
+	GrantTypesSupported                       []string `json:"grant_types_supported"`
+	TokenEndpointAuthMethodsSupported         []string `json:"token_endpoint_auth_methods_supported"`
+	IntrospectionEndpointAuthMethodsSupported []string `json:"introspection_endpoint_auth_methods_supported"`
+}
+
+func issuerURL(addr string) (string, error) {
+	raw := os.Getenv("ISSUER")
+	if raw == "" {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || host == "" {
+			return "", errors.New("set ISSUER to an absolute http or https origin with no path, query, or fragment")
+		}
+		raw = "http://" + net.JoinHostPort(host, port)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("set ISSUER to an absolute http or https origin with no path, query, or fragment")
+	}
+	u.Path = ""
+	u.RawPath = ""
+	return u.String(), nil
+}
+
+func validResource(raw string) bool {
+	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "#?") {
+		return false
+	}
+	if !strings.HasPrefix(raw, "https://") && !strings.HasPrefix(raw, "http://") {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= ' ' || raw[i] == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && u.User == nil
 }
 
 func reply(w http.ResponseWriter, status int, value any) {
@@ -102,7 +168,7 @@ func fail(w http.ResponseWriter, status int, code string) {
 	reply(w, status, map[string]string{"error": code})
 }
 
-func handler(db *sql.DB) http.HandlerFunc {
+func handler(db *sql.DB, issuer string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
@@ -126,8 +192,9 @@ func handler(db *sql.DB) http.HandlerFunc {
 		id, idErr := url.QueryUnescape(rawID)
 		secret, secretErr := url.QueryUnescape(rawSecret)
 		var stored []byte
+		var callerAudience sql.NullString
 		if basic && idErr == nil && secretErr == nil && clientID.MatchString(id) {
-			err := db.QueryRowContext(ctx, "SELECT secret_digest FROM clients WHERE id=$1", id).Scan(&stored)
+			err := db.QueryRowContext(ctx, "SELECT secret_digest, audience FROM clients WHERE id=$1", id).Scan(&stored, &callerAudience)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				fail(w, 500, "server_error")
 				return
@@ -139,7 +206,7 @@ func handler(db *sql.DB) http.HandlerFunc {
 			return
 		}
 		if r.URL.Path == "/introspect" {
-			introspect(ctx, w, db, id, r.PostForm.Get("token"))
+			introspect(ctx, w, db, id, callerAudience, r.PostForm.Get("token"), issuer)
 			return
 		}
 		switch {
@@ -150,15 +217,34 @@ func handler(db *sql.DB) http.HandlerFunc {
 		case r.PostForm.Get("scope") != "":
 			fail(w, 400, "invalid_scope")
 		default:
-			issue(ctx, w, db, id)
+			issue(ctx, w, db, id, r.PostForm)
 		}
 	}
 }
 
-func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id string) {
+func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id string, form url.Values) {
+	var audience any
+	if form.Has("resource") {
+		resource := form.Get("resource")
+		if !validResource(resource) {
+			fail(w, 400, "invalid_target")
+			return
+		}
+		var known bool
+		err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM clients WHERE audience=$1)", resource).Scan(&known)
+		if err != nil {
+			fail(w, 500, "server_error")
+			return
+		}
+		if !known {
+			fail(w, 400, "invalid_target")
+			return
+		}
+		audience = resource
+	}
 	token, err := credential()
 	if err == nil {
-		_, err = db.ExecContext(ctx, "INSERT INTO access_tokens VALUES ($1,$2,now()+interval '1 hour')", digest(token), id)
+		_, err = db.ExecContext(ctx, "INSERT INTO access_tokens (digest, client_id, expires_at, audience) VALUES ($1, $2, now()+interval '1 hour', $3)", digest(token), id, audience)
 	}
 	if err != nil {
 		fail(w, 500, "server_error")
@@ -167,19 +253,33 @@ func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id string) {
 	reply(w, 200, map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": 3600})
 }
 
-func introspect(ctx context.Context, w http.ResponseWriter, db *sql.DB, id, token string) {
+func introspect(ctx context.Context, w http.ResponseWriter, db *sql.DB, caller string, callerAudience sql.NullString, token, issuer string) {
 	if token == "" {
 		fail(w, 400, "invalid_request")
 		return
 	}
+	var owner string
 	var expiry time.Time
-	err := db.QueryRowContext(ctx, "SELECT expires_at FROM access_tokens WHERE digest=$1 AND client_id=$2 AND expires_at>now()", digest(token), id).Scan(&expiry)
+	var audience sql.NullString
+	err := db.QueryRowContext(ctx, "SELECT client_id, expires_at, audience FROM access_tokens WHERE digest=$1 AND expires_at>now()", digest(token)).Scan(&owner, &expiry, &audience)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		reply(w, 200, map[string]bool{"active": false})
 	case err != nil:
 		fail(w, 500, "server_error")
+	case caller == owner || (callerAudience.Valid && audience.Valid && callerAudience.String == audience.String):
+		body := map[string]any{
+			"active":     true,
+			"client_id":  owner,
+			"token_type": "Bearer",
+			"exp":        expiry.Unix(),
+			"iss":        issuer,
+		}
+		if audience.Valid {
+			body["aud"] = audience.String
+		}
+		reply(w, 200, body)
 	default:
-		reply(w, 200, map[string]any{"active": true, "client_id": id, "token_type": "Bearer", "exp": expiry.Unix()})
+		reply(w, 200, map[string]bool{"active": false})
 	}
 }
