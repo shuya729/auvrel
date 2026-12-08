@@ -51,13 +51,13 @@ The default listener is `127.0.0.1:8080`. Set `LISTEN_ADDR` to change it. The de
 
 ## Operations
 
-`init-db` creates the schema. Run it again to upgrade a database created by an older auvrel; it is safe to run more than once. The upgrade adds any missing columns and keeps existing clients and tokens. It runs in one transaction. If the database cannot be upgraded, `init-db` stops with an error and leaves the database unchanged.
+`init-db` creates the schema. To upgrade a database created by an older auvrel, back up the database and run `init-db` with the new binary before starting the new server. A new server on the old schema returns 500 at `/token`. Running `init-db` again is safe when each run finishes before the next starts, and it keeps existing clients and tokens; do not run it concurrently. The upgrade adds any missing columns in one transaction. If the database cannot be upgraded, `init-db` stops with an error and leaves the database unchanged.
 
 A client row from before audiences and scopes were stored has no audience and an empty scope allow-list, the same as `create-client` with no resource and no scopes. That client can still request a token by omitting `scope`. A request that sends `scope` is rejected. A token from before those columns existed has no audience and no scope.
 
 `./auvrel delete-client ID` removes that client. Tokens issued to it are removed with the client, so introspection returns `{"active":false}` for them, including when a resource server asks again. `POST /token` with the deleted client's secret returns 401. An unknown id exits non-zero and changes nothing.
 
-`./auvrel rotate-secret ID` prints a new secret, in the same form as `create-client`, and forgets the old one. Tokens that client already holds are removed. The old secret is no longer trusted, so a token minted with it must not stay active for the rest of the hour. The old secret then receives 401 at `/token`, and the new secret receives a token as usual. Request a new token after rotating. An unknown id exits non-zero and changes nothing.
+`./auvrel rotate-secret ID` prints a new secret, in the same form as `create-client`, and forgets the old one. Tokens that client already holds are removed. The old secret is no longer trusted, so a token minted with it must not stay active for the rest of the hour. The old secret then receives 401 at `/token`, and the new secret receives a token as usual. Request a new token after rotating. An unknown id exits non-zero and changes nothing. A token request that authenticated with the old secret while the rotation is committing can still complete, and that token stays valid until it expires (a window of milliseconds); `delete-client` during an in-flight request may return 500 instead of 401.
 
 Expired tokens are already inactive at introspection. Delete the rows with:
 

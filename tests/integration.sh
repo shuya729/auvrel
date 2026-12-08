@@ -2,6 +2,10 @@
 set -euo pipefail
 : "${TEST_DATABASE_URL:?set TEST_DATABASE_URL to an empty disposable PostgreSQL database}"
 export DATABASE_URL="$TEST_DATABASE_URL"
+if [[ $(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT (to_regclass('clients') IS NOT NULL OR to_regclass('access_tokens') IS NOT NULL)::text") != false ]]; then
+  echo 'refusing to run: TEST_DATABASE_URL must point at an empty database' >&2
+  exit 1
+fi
 export LISTEN_ADDR=127.0.0.1:18081
 base="http://$LISTEN_ADDR"
 issuer="http://127.0.0.1:18081"
