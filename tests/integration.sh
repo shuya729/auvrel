@@ -2,6 +2,10 @@
 set -euo pipefail
 : "${TEST_DATABASE_URL:?set TEST_DATABASE_URL to an empty disposable PostgreSQL database}"
 export DATABASE_URL="$TEST_DATABASE_URL"
+if [[ $(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT (to_regclass('clients') IS NOT NULL OR to_regclass('access_tokens') IS NOT NULL)::text") != false ]]; then
+  echo 'refusing to run: TEST_DATABASE_URL must point at an empty database' >&2
+  exit 1
+fi
 export LISTEN_ADDR=127.0.0.1:18081
 base="http://$LISTEN_ADDR"
 issuer="http://127.0.0.1:18081"
@@ -16,6 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT
 go build -o "$work/auvrel" .
+"$work/auvrel" init-db
 "$work/auvrel" init-db
 alice=$("$work/auvrel" create-client alice)
 bob=$("$work/auvrel" create-client bob)
@@ -166,3 +171,144 @@ curl -fsS "http://127.0.0.1:18082/.well-known/oauth-authorization-server" | jq -
 ' >/dev/null
 kill "$pid2"; wait "$pid2" || true
 pid2=
+keeper=$("$work/auvrel" create-client keeper)
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("aud") | not) and (has("scope") | not)' token -u "keeper:$keeper" -d grant_type=client_credentials
+ktoken=$(jq -er .access_token "$work/response")
+victim=$("$work/auvrel" create-client victim)
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("aud") | not) and (has("scope") | not)' token -u "victim:$victim" --data-urlencode grant_type=client_credentials --data-urlencode "resource=${audience}"
+vtoken=$(jq -er .access_token "$work/response")
+check 200 '.active == true and .client_id == "victim" and .aud == "'"$audience"'"' introspect -u "api:$api" -d "token=$vtoken"
+"$work/auvrel" delete-client victim
+check 401 '.error == "invalid_client"' token -u "victim:$victim" -d grant_type=client_credentials
+check 200 '. == {"active":false}' introspect -u "api:$api" -d "token=$vtoken"
+check 200 '. == {"active":false}' introspect -u "keeper:$keeper" -d "token=$vtoken"
+check 200 '.active and .client_id == "keeper" and (has("aud") | not)' introspect -u "keeper:$keeper" -d "token=$ktoken"
+if "$work/auvrel" delete-client victim >"$work/cli.out" 2>&1; then
+  echo 'deleted client was deleted again' >&2
+  exit 1
+fi
+grep -q 'unknown client' "$work/cli.out"
+if "$work/auvrel" delete-client missing-client >"$work/cli.out" 2>&1; then
+  echo 'unknown client was deleted' >&2
+  exit 1
+fi
+grep -q 'unknown client' "$work/cli.out"
+rotator=$("$work/auvrel" create-client rotator)
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("aud") | not) and (has("scope") | not)' token -u "rotator:$rotator" --data-urlencode grant_type=client_credentials --data-urlencode "resource=${audience}"
+rtok=$(jq -er .access_token "$work/response")
+check 200 '.active == true and .client_id == "rotator" and .aud == "'"$audience"'"' introspect -u "api:$api" -d "token=$rtok"
+rotated=$("$work/auvrel" rotate-secret rotator)
+if [[ -z "$rotated" || "$rotated" == "$rotator" || "$rotated" == *$'\n'* ]]; then
+  echo 'rotate-secret did not print a new secret' >&2
+  exit 1
+fi
+check 401 '.error == "invalid_client"' token -u "rotator:$rotator" -d grant_type=client_credentials
+check 200 '. == {"active":false}' introspect -u "api:$api" -d "token=$rtok"
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("aud") | not) and (has("scope") | not)' token -u "rotator:$rotated" --data-urlencode grant_type=client_credentials --data-urlencode "resource=${audience}"
+ntok=$(jq -er .access_token "$work/response")
+check 200 '.active == true and .client_id == "rotator" and .aud == "'"$audience"'"' introspect -u "api:$api" -d "token=$ntok"
+check 200 '.active and .client_id == "keeper"' introspect -u "keeper:$keeper" -d "token=$ktoken"
+if "$work/auvrel" rotate-secret missing-client >"$work/cli.out" 2>&1; then
+  echo 'unknown client was rotated' >&2
+  exit 1
+fi
+grep -q 'unknown client' "$work/cli.out"
+kill "$pid"; wait "$pid" || true
+pid=
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+DROP TABLE IF EXISTS access_tokens;
+DROP TABLE IF EXISTS clients;
+CREATE TABLE clients (
+    id text PRIMARY KEY,
+    secret_digest bytea NOT NULL CHECK (octet_length(secret_digest) = 32)
+);
+CREATE TABLE access_tokens (
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    client_id text NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX access_tokens_expiry_idx ON access_tokens(expires_at);
+INSERT INTO clients (id, secret_digest) VALUES ('legacy', sha256('legacy-secret'::bytea));
+INSERT INTO access_tokens (digest, client_id, expires_at) VALUES (sha256('legacy-token'::bytea), 'legacy', now() + interval '1 hour');
+SQL
+"$work/auvrel" init-db
+"$work/auvrel" init-db
+row=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT (audience IS NULL)::text, (scopes = '')::text, (secret_digest = sha256('legacy-secret'::bytea))::text FROM clients WHERE id='legacy'")
+if [[ "$row" != "true|true|true" ]]; then
+  echo "legacy client was not preserved: $row" >&2
+  exit 1
+fi
+row=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT count(*)::text, bool_and(audience IS NULL)::text, bool_and(scope IS NULL)::text, bool_and(expires_at > now())::text FROM access_tokens WHERE client_id='legacy'")
+if [[ "$row" != "1|true|true|true" ]]; then
+  echo "legacy token was not preserved: $row" >&2
+  exit 1
+fi
+start
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("scope") | not) and (has("aud") | not)' token -u legacy:legacy-secret -d grant_type=client_credentials
+check 400 '.error == "invalid_scope"' token -u legacy:legacy-secret --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp
+check 200 '.active and .client_id == "legacy" and .token_type == "Bearer" and .iss == "'"$issuer"'" and (has("aud") | not) and (has("scope") | not)' introspect -u legacy:legacy-secret --data-urlencode token=legacy-token
+kill "$pid"; wait "$pid" || true
+pid=
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+DROP TABLE IF EXISTS access_tokens;
+DROP TABLE IF EXISTS clients;
+CREATE TABLE clients (
+    id text PRIMARY KEY,
+    secret_digest bytea NOT NULL,
+    audience integer
+);
+CREATE TABLE access_tokens (
+    digest bytea PRIMARY KEY,
+    client_id text NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL
+);
+SQL
+if "$work/auvrel" init-db >"$work/cli.out" 2>&1; then
+  echo 'incompatible schema was upgraded' >&2
+  exit 1
+fi
+grep -q 'incompatible schema' "$work/cli.out"
+count=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT count(*) FROM information_schema.columns WHERE table_name='clients' AND column_name='scopes'")
+if [[ "$count" != "0" ]]; then
+  echo "incompatible upgrade was committed: scopes=$count" >&2
+  exit 1
+fi
+count=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT data_type FROM information_schema.columns WHERE table_name='clients' AND column_name='audience'")
+if [[ "$count" != "integer" ]]; then
+  echo "incompatible audience column was changed: $count" >&2
+  exit 1
+fi
+count=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT count(*) FROM information_schema.columns WHERE table_name='access_tokens' AND column_name='scope'")
+if [[ "$count" != "0" ]]; then
+  echo "incompatible upgrade was committed: scope=$count" >&2
+  exit 1
+fi
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+DROP TABLE IF EXISTS access_tokens;
+DROP TABLE IF EXISTS clients;
+CREATE TABLE clients (
+    id text PRIMARY KEY,
+    secret_digest bytea NOT NULL CHECK (octet_length(secret_digest) = 32),
+    audience text,
+    scopes text NOT NULL DEFAULT ''
+);
+CREATE TABLE access_tokens (
+    digest bytea PRIMARY KEY CHECK (octet_length(digest) = 32),
+    client_id text NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
+    expires_at timestamptz NOT NULL,
+    audience text,
+    scope text
+);
+CREATE INDEX access_tokens_expiry_idx ON access_tokens(expires_at);
+SQL
+if "$work/auvrel" init-db >"$work/cli.out" 2>&1; then
+  echo 'foreign key without cascade was accepted' >&2
+  exit 1
+fi
+grep -q 'ON DELETE CASCADE' "$work/cli.out"
+del=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT confdeltype FROM pg_constraint WHERE conrelid = 'access_tokens'::regclass AND contype = 'f'")
+if [[ "$del" != "r" ]]; then
+  echo "restrict foreign key was changed: $del" >&2
+  exit 1
+fi
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP TABLE IF EXISTS access_tokens; DROP TABLE IF EXISTS clients;" >/dev/null

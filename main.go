@@ -64,8 +64,7 @@ func run(args []string) error {
 	}
 	switch {
 	case len(args) == 1 && args[0] == "init-db":
-		_, err := db.ExecContext(ctx, schema)
-		return err
+		return initDB(ctx, db)
 	case len(args) >= 2 && args[0] == "create-client" && clientID.MatchString(args[1]):
 		var audience any
 		scopeArgs := args[2:]
@@ -97,6 +96,48 @@ func run(args []string) error {
 		}
 		_, err = fmt.Println(secret)
 		return err
+	case len(args) == 2 && args[0] == "delete-client" && clientID.MatchString(args[1]):
+		res, err := db.ExecContext(ctx, "DELETE FROM clients WHERE id=$1", args[1])
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("unknown client %s", args[1])
+		}
+		return nil
+	case len(args) == 2 && args[0] == "rotate-secret" && clientID.MatchString(args[1]):
+		secret, err := credential()
+		if err != nil {
+			return err
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		res, err := tx.ExecContext(ctx, "UPDATE clients SET secret_digest=$1 WHERE id=$2", digest(secret), args[1])
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("unknown client %s", args[1])
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM access_tokens WHERE client_id=$1", args[1]); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		_, err = fmt.Println(secret)
+		return err
 	case len(args) == 1 && args[0] == "serve":
 		addr := os.Getenv("LISTEN_ADDR")
 		if addr == "" {
@@ -123,8 +164,41 @@ func run(args []string) error {
 		server := &http.Server{Addr: addr, Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
 		return server.ListenAndServe()
 	default:
-		return errors.New("usage: auvrel init-db | create-client ID [RESOURCE] [SCOPE ...] | serve")
+		return errors.New("usage: auvrel init-db | create-client ID [RESOURCE] [SCOPE ...] | delete-client ID | rotate-secret ID | serve")
 	}
+}
+
+func initDB(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	const want = "access_tokens.audience text YES,access_tokens.client_id text NO,access_tokens.digest bytea NO,access_tokens.expires_at timestamp with time zone NO,access_tokens.scope text YES,clients.audience text YES,clients.id text NO,clients.scopes text NO,clients.secret_digest bytea NO"
+	var got string
+	var cascade bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT coalesce(string_agg(table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable, ',' ORDER BY table_name, column_name), ''),
+		       EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'access_tokens'::regclass AND confrelid = 'clients'::regclass AND contype = 'f' AND confdeltype = 'c')
+		FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		  AND (table_name, column_name) IN (
+		    ('clients','id'),('clients','secret_digest'),('clients','audience'),('clients','scopes'),
+		    ('access_tokens','digest'),('access_tokens','client_id'),('access_tokens','expires_at'),
+		    ('access_tokens','audience'),('access_tokens','scope'))`).Scan(&got, &cascade)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("incompatible schema: found %s; expected %s", got, want)
+	}
+	if !cascade {
+		return errors.New("incompatible schema: access_tokens.client_id must reference clients(id) ON DELETE CASCADE")
+	}
+	return tx.Commit()
 }
 
 type serverMetadata struct {
