@@ -66,19 +66,33 @@ func run(args []string) error {
 	case len(args) == 1 && args[0] == "init-db":
 		_, err := db.ExecContext(ctx, schema)
 		return err
-	case (len(args) == 2 || len(args) == 3) && args[0] == "create-client" && clientID.MatchString(args[1]):
+	case len(args) >= 2 && args[0] == "create-client" && clientID.MatchString(args[1]):
 		var audience any
-		if len(args) == 3 {
-			if !validResource(args[2]) {
+		scopeArgs := args[2:]
+		if len(scopeArgs) > 0 && validResource(scopeArgs[0]) {
+			audience = scopeArgs[0]
+			scopeArgs = scopeArgs[1:]
+		}
+		seen := map[string]struct{}{}
+		scopes := make([]string, 0, len(scopeArgs))
+		for _, scope := range scopeArgs {
+			if strings.Contains(scope, "://") {
 				return errors.New("RESOURCE must be an absolute http or https URI with no userinfo, query, or fragment")
 			}
-			audience = args[2]
+			if !validScopeToken(scope) {
+				return errors.New("SCOPE must be an RFC 6749 scope token")
+			}
+			if _, ok := seen[scope]; ok {
+				return errors.New("duplicate SCOPE")
+			}
+			seen[scope] = struct{}{}
+			scopes = append(scopes, scope)
 		}
 		secret, err := credential()
 		if err != nil {
 			return err
 		}
-		if _, err = db.ExecContext(ctx, "INSERT INTO clients (id, secret_digest, audience) VALUES ($1, $2, $3)", args[1], digest(secret), audience); err != nil {
+		if _, err = db.ExecContext(ctx, "INSERT INTO clients (id, secret_digest, audience, scopes) VALUES ($1, $2, $3, $4)", args[1], digest(secret), audience, strings.Join(scopes, " ")); err != nil {
 			return err
 		}
 		_, err = fmt.Println(secret)
@@ -109,7 +123,7 @@ func run(args []string) error {
 		server := &http.Server{Addr: addr, Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute}
 		return server.ListenAndServe()
 	default:
-		return errors.New("usage: auvrel init-db | create-client ID [RESOURCE] | serve")
+		return errors.New("usage: auvrel init-db | create-client ID [RESOURCE] [SCOPE ...] | serve")
 	}
 }
 
@@ -138,6 +152,45 @@ func issuerURL(addr string) (string, error) {
 	u.Path = ""
 	u.RawPath = ""
 	return u.String(), nil
+}
+
+func validScopeToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c >= 0x7f || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func grantedScope(raw, allowed string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	permit := map[string]struct{}{}
+	if allowed != "" {
+		for _, scope := range strings.Split(allowed, " ") {
+			permit[scope] = struct{}{}
+		}
+	}
+	seen := map[string]struct{}{}
+	for _, scope := range strings.Split(raw, " ") {
+		if !validScopeToken(scope) {
+			return "", false
+		}
+		if _, ok := seen[scope]; ok {
+			return "", false
+		}
+		seen[scope] = struct{}{}
+		if _, ok := permit[scope]; !ok {
+			return "", false
+		}
+	}
+	return raw, true
 }
 
 func validResource(raw string) bool {
@@ -193,8 +246,9 @@ func handler(db *sql.DB, issuer string) http.HandlerFunc {
 		secret, secretErr := url.QueryUnescape(rawSecret)
 		var stored []byte
 		var callerAudience sql.NullString
+		var allowedScopes string
 		if basic && idErr == nil && secretErr == nil && clientID.MatchString(id) {
-			err := db.QueryRowContext(ctx, "SELECT secret_digest, audience FROM clients WHERE id=$1", id).Scan(&stored, &callerAudience)
+			err := db.QueryRowContext(ctx, "SELECT secret_digest, audience, scopes FROM clients WHERE id=$1", id).Scan(&stored, &callerAudience, &allowedScopes)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				fail(w, 500, "server_error")
 				return
@@ -214,15 +268,13 @@ func handler(db *sql.DB, issuer string) http.HandlerFunc {
 			fail(w, 400, "invalid_request")
 		case r.PostForm.Get("grant_type") != "client_credentials":
 			fail(w, 400, "unsupported_grant_type")
-		case r.PostForm.Get("scope") != "":
-			fail(w, 400, "invalid_scope")
 		default:
-			issue(ctx, w, db, id, r.PostForm)
+			issue(ctx, w, db, id, allowedScopes, r.PostForm)
 		}
 	}
 }
 
-func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id string, form url.Values) {
+func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id, allowed string, form url.Values) {
 	var audience any
 	if form.Has("resource") {
 		resource := form.Get("resource")
@@ -242,15 +294,28 @@ func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id string, fo
 		}
 		audience = resource
 	}
+	var scope any
+	if form.Has("scope") {
+		granted, ok := grantedScope(form.Get("scope"), allowed)
+		if !ok {
+			fail(w, 400, "invalid_scope")
+			return
+		}
+		scope = granted
+	}
 	token, err := credential()
 	if err == nil {
-		_, err = db.ExecContext(ctx, "INSERT INTO access_tokens (digest, client_id, expires_at, audience) VALUES ($1, $2, now()+interval '1 hour', $3)", digest(token), id, audience)
+		_, err = db.ExecContext(ctx, "INSERT INTO access_tokens (digest, client_id, expires_at, audience, scope) VALUES ($1, $2, now()+interval '1 hour', $3, $4)", digest(token), id, audience, scope)
 	}
 	if err != nil {
 		fail(w, 500, "server_error")
 		return
 	}
-	reply(w, 200, map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": 3600})
+	body := map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": 3600}
+	if scope != nil {
+		body["scope"] = scope
+	}
+	reply(w, 200, body)
 }
 
 func introspect(ctx context.Context, w http.ResponseWriter, db *sql.DB, caller string, callerAudience sql.NullString, token, issuer string) {
@@ -261,7 +326,8 @@ func introspect(ctx context.Context, w http.ResponseWriter, db *sql.DB, caller s
 	var owner string
 	var expiry time.Time
 	var audience sql.NullString
-	err := db.QueryRowContext(ctx, "SELECT client_id, expires_at, audience FROM access_tokens WHERE digest=$1 AND expires_at>now()", digest(token)).Scan(&owner, &expiry, &audience)
+	var scope sql.NullString
+	err := db.QueryRowContext(ctx, "SELECT client_id, expires_at, audience, scope FROM access_tokens WHERE digest=$1 AND expires_at>now()", digest(token)).Scan(&owner, &expiry, &audience, &scope)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		reply(w, 200, map[string]bool{"active": false})
@@ -277,6 +343,9 @@ func introspect(ctx context.Context, w http.ResponseWriter, db *sql.DB, caller s
 		}
 		if audience.Valid {
 			body["aud"] = audience.String
+		}
+		if scope.Valid {
+			body["scope"] = scope.String
 		}
 		reply(w, 200, body)
 	default:

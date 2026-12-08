@@ -21,11 +21,25 @@ alice=$("$work/auvrel" create-client alice)
 bob=$("$work/auvrel" create-client bob)
 api=$("$work/auvrel" create-client api "$audience")
 other=$("$work/auvrel" create-client other https://other.example/)
-if "$work/auvrel" create-client bad 'not a uri' >"$work/cli.out" 2>&1; then
+agent=$("$work/auvrel" create-client agent mcp)
+reader=$("$work/auvrel" create-client reader read mcp)
+both=$("$work/auvrel" create-client both "$audience" mcp)
+if "$work/auvrel" create-client bad 'https://user:pass@api.example/orders' >"$work/cli.out" 2>&1; then
   echo 'invalid resource was accepted' >&2
   exit 1
 fi
 grep -q RESOURCE "$work/cli.out"
+if "$work/auvrel" create-client bad 'not a uri' >"$work/cli.out" 2>&1; then
+  echo 'invalid scope was accepted' >&2
+  exit 1
+fi
+grep -q SCOPE "$work/cli.out"
+if "$work/auvrel" create-client dup mcp mcp >"$work/cli.out" 2>&1; then
+  echo 'duplicate scope was accepted' >&2
+  exit 1
+fi
+grep -q 'duplicate SCOPE' "$work/cli.out"
+"$work/auvrel" create-client dup mcp >/dev/null
 if ISSUER='http://127.0.0.1:18081/auth' "$work/auvrel" serve >"$work/issuer.out" 2>&1; then
   echo 'issuer with a path was accepted' >&2
   exit 1
@@ -56,12 +70,32 @@ check 401 '.error == "invalid_client"' token -u alice:wrong -d grant_type=client
 check 400 '.error == "unsupported_grant_type"' token -u "alice:$alice" -d grant_type=password
 check 400 '.error == "invalid_request"' token -u "alice:$alice" -d 'grant_type=client_credentials&grant_type=client_credentials'
 check 400 '.error == "invalid_scope"' token -u "alice:$alice" -d 'grant_type=client_credentials&scope=admin'
-check 200 '.token_type == "Bearer" and .expires_in == 3600' token -u "alice:$alice" -d grant_type=client_credentials
+check 400 '.error == "invalid_scope"' token -u "alice:$alice" --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp
+check 400 '.error == "invalid_request"' token -u "agent:$agent" --data-urlencode scope=mcp
+check 400 '.error == "invalid_request"' token -u "agent:$agent" -d 'grant_type=client_credentials&scope=mcp&scope=mcp'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" -d 'grant_type=client_credentials&scope='
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" -d 'grant_type=client_credentials&scope=%20mcp'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" -d 'grant_type=client_credentials&scope=mcp%20'
+check 400 '.error == "invalid_scope"' token -u "reader:$reader" -d 'grant_type=client_credentials&scope=mcp%20%20read'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" -d 'grant_type=client_credentials&scope=mcp%20mcp'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode scope=MCP
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode 'scope=mcp read'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode 'scope=mcp"read'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode 'scope=mcp\read'
+check 400 '.error == "invalid_scope"' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode 'scope=mcpé'
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("scope") | not)' token -u "agent:$agent" -d grant_type=client_credentials
+atoken=$(jq -er .access_token "$work/response")
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and .scope == "mcp" and (has("aud") | not)' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and .scope == "mcp" and (has("aud") | not)' token -u "reader:$reader" --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and .scope == "mcp read"' token -u "reader:$reader" --data-urlencode grant_type=client_credentials --data-urlencode 'scope=mcp read'
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and .scope == "mcp"' token -u "both:$both" --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("scope") | not)' token -u "alice:$alice" -d grant_type=client_credentials
 token=$(jq -er .access_token "$work/response")
 kill "$pid"; wait "$pid" || true
 pid=
 start
-check 200 '.active and .client_id == "alice" and .token_type == "Bearer" and .iss == "'"$issuer"'" and (.exp | type == "number") and (has("aud") | not)' introspect -u "alice:$alice" -d "token=$token"
+check 200 '.active and .client_id == "alice" and .token_type == "Bearer" and .iss == "'"$issuer"'" and (.exp | type == "number") and (has("aud") | not) and (has("scope") | not)' introspect -u "alice:$alice" -d "token=$token"
+check 200 '.active and .client_id == "agent" and (has("aud") | not) and (has("scope") | not)' introspect -u "agent:$agent" -d "token=$atoken"
 check 200 '. == {"active":false}' introspect -u "bob:$bob" -d "token=$token"
 check 200 '. == {"active":false}' introspect -u "api:$api" -d "token=$token"
 check 200 '. == {"active":false}' introspect -u "alice:$alice" -d token=unknown
@@ -92,17 +126,30 @@ check 400 '.error == "invalid_target"' token -u "alice:$alice" --data-urlencode 
 check 400 '.error == "invalid_target"' token -u "alice:$alice" --data-urlencode grant_type=client_credentials --data-urlencode 'resource=https://user:pass@api.example/orders'
 check 400 '.error == "invalid_target"' token -u "alice:$alice" -d 'grant_type=client_credentials&resource='
 check 400 '.error == "invalid_request"' token -u "alice:$alice" -d "grant_type=client_credentials&resource=${audience}&resource=${audience}"
-check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("aud") | not)' token -u "alice:$alice" --data-urlencode grant_type=client_credentials --data-urlencode "resource=${audience}"
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and (has("aud") | not) and (has("scope") | not)' token -u "alice:$alice" --data-urlencode grant_type=client_credentials --data-urlencode "resource=${audience}"
 rtoken=$(jq -er .access_token "$work/response")
 kill "$pid"; wait "$pid" || true
 pid=
 start
-check 200 '.active == true and .client_id == "alice" and .aud == "'"$audience"'" and .iss == "'"$issuer"'" and .token_type == "Bearer" and (.exp | type == "number")' introspect -u "api:$api" -d "token=${rtoken}&token_type_hint=access_token"
+check 200 '.active == true and .client_id == "alice" and .aud == "'"$audience"'" and .iss == "'"$issuer"'" and .token_type == "Bearer" and (.exp | type == "number") and (has("scope") | not)' introspect -u "api:$api" -d "token=${rtoken}&token_type_hint=access_token"
 check 200 '.active == true and .client_id == "alice" and .aud == "'"$audience"'" and .iss == "'"$issuer"'"' introspect -u "alice:$alice" -d "token=$rtoken"
 check 200 '. == {"active":false}' introspect -u "bob:$bob" -d "token=$rtoken"
 check 200 '. == {"active":false}' introspect -u "other:$other" -d "token=$rtoken"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "UPDATE access_tokens SET expires_at=now() WHERE audience='${audience}'" >/dev/null
 check 200 '. == {"active":false}' introspect -u "api:$api" -d "token=$rtoken"
+check 400 '.error == "invalid_target"' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp --data-urlencode resource=https://unknown.example/api
+check 200 '.token_type == "Bearer" and .expires_in == 3600 and .scope == "mcp" and (has("aud") | not)' token -u "agent:$agent" --data-urlencode grant_type=client_credentials --data-urlencode scope=mcp --data-urlencode "resource=${audience}"
+stoken=$(jq -er .access_token "$work/response")
+kill "$pid"; wait "$pid" || true
+pid=
+start
+check 200 '.active == true and .client_id == "agent" and .aud == "'"$audience"'" and .scope == "mcp" and .iss == "'"$issuer"'" and .token_type == "Bearer" and (.exp | type == "number")' introspect -u "api:$api" -d "token=$stoken"
+check 200 '.active == true and .client_id == "agent" and .aud == "'"$audience"'" and .scope == "mcp" and .iss == "'"$issuer"'"' introspect -u "agent:$agent" -d "token=$stoken"
+check 200 '. == {"active":false}' introspect -u "bob:$bob" -d "token=$stoken"
+check 200 '. == {"active":false}' introspect -u "other:$other" -d "token=$stoken"
+check 200 '. == {"active":false}' introspect -u "reader:$reader" -d "token=$stoken"
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "UPDATE access_tokens SET expires_at=now() WHERE client_id='agent' AND scope='mcp'" >/dev/null
+check 200 '. == {"active":false}' introspect -u "api:$api" -d "token=$stoken"
 LISTEN_ADDR=127.0.0.1:18082 ISSUER=https://auth.example.com "$work/auvrel" serve &
 pid2=$!
 for _ in {1..50}; do
@@ -113,7 +160,9 @@ done
 curl -fsS "http://127.0.0.1:18082/.well-known/oauth-authorization-server" | jq -e '
   .issuer == "https://auth.example.com" and
   .token_endpoint == "https://auth.example.com/token" and
-  .introspection_endpoint == "https://auth.example.com/introspect"
+  .introspection_endpoint == "https://auth.example.com/introspect" and
+  (has("authorization_endpoint") | not) and
+  (has("scopes_supported") | not)
 ' >/dev/null
 kill "$pid2"; wait "$pid2" || true
 pid2=
