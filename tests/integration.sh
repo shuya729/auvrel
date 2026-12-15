@@ -13,7 +13,7 @@ if [[ -z $lock ]]; then
   exit 1
 fi
 want=$((lock))
-keys=$(grep -oE 'pg_advisory_xact_lock\([0-9]+\)' README.md | tr -dc '0-9\n')
+keys=$(grep -oE 'pg_advisory_xact_lock\([0-9]+\)' README.md | tr -dc '0-9\n' || true)
 if [[ -z $keys ]]; then
   echo 'README has no pg_advisory_xact_lock(KEY)' >&2
   exit 1
