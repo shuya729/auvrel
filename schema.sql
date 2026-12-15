@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS access_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS access_tokens_expiry_idx ON access_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS access_tokens_client_id_idx ON access_tokens(client_id);
 
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS audience text;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS scopes text NOT NULL DEFAULT '';

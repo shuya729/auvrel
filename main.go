@@ -30,6 +30,7 @@ var schema string
 var clientID = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,128}$`)
 
 // revocationLock is the transaction advisory lock key that delete-client and rotate-secret hold ("auvrel" in ASCII).
+// The README cleanup SQL takes it too, as 107157126276460.
 const revocationLock = 0x61757672656c
 
 func credential() (string, error) {
