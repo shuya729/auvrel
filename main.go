@@ -97,7 +97,16 @@ func run(args []string) error {
 		_, err = fmt.Println(secret)
 		return err
 	case len(args) == 2 && args[0] == "delete-client" && clientID.MatchString(args[1]):
-		res, err := db.ExecContext(ctx, "DELETE FROM clients WHERE id=$1", args[1])
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// Revoke every token for this client's audience first: the subquery needs the row. A NULL audience matches nothing.
+		if _, err = tx.ExecContext(ctx, "DELETE FROM access_tokens WHERE audience = (SELECT audience FROM clients WHERE id=$1)", args[1]); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM clients WHERE id=$1", args[1])
 		if err != nil {
 			return err
 		}
@@ -108,7 +117,7 @@ func run(args []string) error {
 		if n == 0 {
 			return fmt.Errorf("unknown client %s", args[1])
 		}
-		return nil
+		return tx.Commit()
 	case len(args) == 2 && args[0] == "rotate-secret" && clientID.MatchString(args[1]):
 		secret, err := credential()
 		if err != nil {
