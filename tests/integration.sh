@@ -6,6 +6,24 @@ if [[ $(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT (to_regclass('cli
   echo 'refusing to run: TEST_DATABASE_URL must point at an empty database' >&2
   exit 1
 fi
+# The advisory lock key in the README cleanup SQL must equal revocationLock in main.go.
+lock=$(sed -nE 's/^const revocationLock = (0x[0-9a-fA-F]+|[0-9]+)([[:space:]].*)?$/\1/p' main.go)
+if [[ -z $lock ]]; then
+  echo 'revocationLock not found in main.go' >&2
+  exit 1
+fi
+want=$((lock))
+keys=$(grep -oE 'pg_advisory_xact_lock\([0-9]+\)' README.md | tr -dc '0-9\n')
+if [[ -z $keys ]]; then
+  echo 'README has no pg_advisory_xact_lock(KEY)' >&2
+  exit 1
+fi
+while read -r key; do
+  if [[ $key != $want ]]; then
+    echo "README lock key $key does not match main.go revocationLock $lock = $want" >&2
+    exit 1
+  fi
+done <<<"$keys"
 export LISTEN_ADDR=127.0.0.1:18081
 base="http://$LISTEN_ADDR"
 issuer="http://127.0.0.1:18081"
