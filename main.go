@@ -29,6 +29,9 @@ var schema string
 
 var clientID = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,128}$`)
 
+// revocationLock is the transaction advisory lock key that delete-client and rotate-secret hold ("auvrel" in ASCII).
+const revocationLock = 0x61757672656c
+
 func credential() (string, error) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -102,20 +105,24 @@ func run(args []string) error {
 			return err
 		}
 		defer tx.Rollback()
-		// Revoke every token for this client's audience first: the subquery needs the row. A NULL audience matches nothing.
-		if _, err = tx.ExecContext(ctx, "DELETE FROM access_tokens WHERE audience = (SELECT audience FROM clients WHERE id=$1)", args[1]); err != nil {
+		// One token revocation at a time: concurrent deletes of token rows could lock them in different orders and deadlock.
+		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", revocationLock); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, "DELETE FROM clients WHERE id=$1", args[1])
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
+		// Delete the row first: this waits for any /token holding it FOR SHARE, so the token
+		// revocation below runs on a newer snapshot and also removes the token that request issued.
+		var audience sql.NullString
+		err = tx.QueryRowContext(ctx, "DELETE FROM clients WHERE id=$1 RETURNING audience", args[1]).Scan(&audience)
+		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("unknown client %s", args[1])
+		}
+		if err != nil {
+			return err
+		}
+		if audience.Valid {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM access_tokens WHERE audience=$1", audience.String); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	case len(args) == 2 && args[0] == "rotate-secret" && clientID.MatchString(args[1]):
@@ -128,6 +135,10 @@ func run(args []string) error {
 			return err
 		}
 		defer tx.Rollback()
+		// One token revocation at a time: concurrent deletes of token rows could lock them in different orders and deadlock.
+		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", revocationLock); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, "UPDATE clients SET secret_digest=$1 WHERE id=$2", digest(secret), args[1])
 		if err != nil {
 			return err
@@ -358,6 +369,12 @@ func handler(db *sql.DB, issuer string) http.HandlerFunc {
 }
 
 func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id, allowed string, form url.Values) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		fail(w, 500, "server_error")
+		return
+	}
+	defer tx.Rollback()
 	var audience any
 	if form.Has("resource") {
 		resource := form.Get("resource")
@@ -365,13 +382,15 @@ func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id, allowed s
 			fail(w, 400, "invalid_target")
 			return
 		}
-		var known bool
-		err := db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM clients WHERE audience=$1)", resource).Scan(&known)
+		// Lock every client registering this resource until the token is committed, so a
+		// concurrent delete-client of one of them waits and then revokes this token too.
+		var known int
+		err = tx.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM clients WHERE audience=$1 FOR SHARE) s", resource).Scan(&known)
 		if err != nil {
 			fail(w, 500, "server_error")
 			return
 		}
-		if !known {
+		if known == 0 {
 			fail(w, 400, "invalid_target")
 			return
 		}
@@ -388,7 +407,10 @@ func issue(ctx context.Context, w http.ResponseWriter, db *sql.DB, id, allowed s
 	}
 	token, err := credential()
 	if err == nil {
-		_, err = db.ExecContext(ctx, "INSERT INTO access_tokens (digest, client_id, expires_at, audience, scope) VALUES ($1, $2, now()+interval '1 hour', $3, $4)", digest(token), id, audience, scope)
+		_, err = tx.ExecContext(ctx, "INSERT INTO access_tokens (digest, client_id, expires_at, audience, scope) VALUES ($1, $2, statement_timestamp()+interval '1 hour', $3, $4)", digest(token), id, audience, scope)
+	}
+	if err == nil {
+		err = tx.Commit()
 	}
 	if err != nil {
 		fail(w, 500, "server_error")
