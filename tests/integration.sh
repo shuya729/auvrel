@@ -312,6 +312,46 @@ check 200 '. == {"active":false}' introspect -u "rs5:$rs5" -d "token=$t_race"
 # The audience is still registered by rs5, so tokens issued after the deletion are valid.
 t_after=$(issue caller "$caller" "$race")
 check 200 '.active and .aud == "'"$race"'"' introspect -u "rs5:$rs5" -d "token=$t_after"
+# delete-client and rotate-secret take turns, even for unrelated clients. Without that, two resource servers that each
+# hold a token for the other's audience deadlock when deleted together: each delete removes its own tokens, then needs
+# the other's. A trigger holds the first delete after its own tokens are gone; the others must wait for it.
+x1=https://x1.example/mcp
+x2=https://x2.example/mcp
+x1s=$("$work/auvrel" create-client x1 "$x1")
+x2s=$("$work/auvrel" create-client x2 "$x2")
+"$work/auvrel" create-client x3 >/dev/null
+issue x1 "$x1s" "$x2" >/dev/null
+issue x2 "$x2s" "$x1" >/dev/null
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE FUNCTION hold_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(16); RETURN NULL; END $$;
+CREATE TRIGGER hold_delete AFTER DELETE ON clients FOR EACH STATEMENT EXECUTE FUNCTION hold_delete();
+SQL
+PGAPPNAME=hold_delete psql "$DATABASE_URL" -c 'SELECT pg_advisory_xact_lock(16), pg_sleep(30)' >/dev/null 2>&1 &
+hold=$!
+waitfor "SELECT count(*) FROM pg_stat_activity WHERE $here AND application_name = 'hold_delete' AND wait_event = 'PgSleep'"
+advisory="FROM pg_stat_activity WHERE $here AND wait_event_type = 'Lock' AND wait_event = 'advisory'"
+"$work/auvrel" delete-client x1 >"$work/x1.out" 2>&1 &
+d1=$!
+waitfor "SELECT count(*) $advisory"
+"$work/auvrel" delete-client x2 >"$work/x2.out" 2>&1 &
+d2=$!
+"$work/auvrel" rotate-secret x3 >"$work/x3.out" 2>&1 &
+d3=$!
+waitfor "SELECT (count(*) = 3)::int $advisory"
+count "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE $here AND application_name = 'hold_delete'" >/dev/null
+wait "$hold" || true
+for p in "$d1" "$d2" "$d3"; do
+  if ! wait "$p"; then
+    cat "$work/x1.out" "$work/x2.out" "$work/x3.out" >&2
+    exit 1
+  fi
+done
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+DROP TRIGGER hold_delete ON clients;
+DROP FUNCTION hold_delete();
+SQL
+[[ $(count "SELECT count(*) FROM clients WHERE id IN ('x1','x2')") == 0 ]]
+[[ $(count "SELECT count(*) FROM access_tokens WHERE audience IN ('$x1','$x2')") == 0 ]]
 kill "$pid"; wait "$pid" || true
 pid=
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
@@ -332,6 +372,7 @@ INSERT INTO access_tokens (digest, client_id, expires_at) VALUES (sha256('legacy
 SQL
 "$work/auvrel" init-db
 "$work/auvrel" init-db
+[[ $(count "SELECT count(*) FROM pg_indexes WHERE tablename = 'access_tokens' AND indexname = 'access_tokens_client_id_idx'") == 1 ]]
 row=$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "SELECT (audience IS NULL)::text, (scopes = '')::text, (secret_digest = sha256('legacy-secret'::bytea))::text FROM clients WHERE id='legacy'")
 if [[ "$row" != "true|true|true" ]]; then
   echo "legacy client was not preserved: $row" >&2
