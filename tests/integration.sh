@@ -236,19 +236,19 @@ check 200 '. == {"active":false}' introspect -u "rs2:$rs2" -d "token=$t_plain"
 check 200 '.active' introspect -u "rs2:$rs2" -d "token=$t_shared"
 check 200 '.active' introspect -u "rs3:$rs3" -d "token=$t_third"
 check 200 '.active and (has("aud") | not)' introspect -u "caller:$caller" -d "token=$t_none"
-# A failure after the tokens are deleted leaves both the client and its tokens in place.
+# A failure while revoking the audience tokens leaves both the client and its tokens in place.
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
-CREATE FUNCTION refuse_client_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$;
-CREATE TRIGGER refuse_client_delete BEFORE DELETE ON clients FOR EACH ROW EXECUTE FUNCTION refuse_client_delete();
+CREATE FUNCTION refuse_token_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$;
+CREATE TRIGGER refuse_token_delete BEFORE DELETE ON access_tokens FOR EACH ROW EXECUTE FUNCTION refuse_token_delete();
 SQL
 if "$work/auvrel" delete-client rs1 >"$work/cli.out" 2>&1; then
-  echo 'delete-client succeeded although the client delete failed' >&2
+  echo 'delete-client succeeded although the token delete failed' >&2
   exit 1
 fi
 grep -q 'delete refused' "$work/cli.out"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
-DROP TRIGGER refuse_client_delete ON clients;
-DROP FUNCTION refuse_client_delete();
+DROP TRIGGER refuse_token_delete ON access_tokens;
+DROP FUNCTION refuse_token_delete();
 SQL
 [[ $(count "SELECT count(*) FROM clients WHERE id='rs1'") == 1 ]]
 [[ $(count "SELECT count(*) FROM access_tokens WHERE audience='$shared'") == 1 ]]
@@ -266,6 +266,52 @@ rs1b=$("$work/auvrel" create-client rs1 "$shared")
 check 200 '. == {"active":false}' introspect -u "rs1:$rs1b" -d "token=$t_shared"
 t_new=$(issue caller "$caller" "$shared")
 check 200 '.active and .aud == "'"$shared"'"' introspect -u "rs1:$rs1b" -d "token=$t_new"
+# A token request that has passed its audience check but not yet inserted its token when one of the
+# audience's resource servers is deleted does not leave a token behind. An advisory lock holds it there.
+race=https://race.example/mcp
+"$work/auvrel" create-client rs4 "$race" >/dev/null
+rs5=$("$work/auvrel" create-client rs5 "$race")
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE FUNCTION hold_token() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(15); RETURN NEW; END $$;
+CREATE TRIGGER hold_token BEFORE INSERT ON access_tokens FOR EACH ROW EXECUTE FUNCTION hold_token();
+SQL
+here="datname = current_database()"
+waitfor() {
+  for _ in {1..100}; do
+    [[ $(count "$1") != 0 ]] && return
+    sleep 0.1
+  done
+  echo "timed out waiting for: $1" >&2
+  exit 1
+}
+PGAPPNAME=hold_token psql "$DATABASE_URL" -c 'SELECT pg_advisory_xact_lock(15), pg_sleep(30)' >/dev/null 2>&1 &
+hold=$!
+waitfor "SELECT count(*) FROM pg_stat_activity WHERE $here AND application_name = 'hold_token' AND wait_event = 'PgSleep'"
+curl -sS -o "$work/race.json" -w '%{http_code}' -u "caller:$caller" --data-urlencode grant_type=client_credentials --data-urlencode "resource=$race" "$base/token" >"$work/race.status" &
+request=$!
+waitfor "SELECT count(*) FROM pg_stat_activity WHERE $here AND wait_event_type = 'Lock' AND wait_event = 'advisory'"
+"$work/auvrel" delete-client rs4 &
+deleter=$!
+for _ in {1..100}; do
+  kill -0 "$deleter" 2>/dev/null || break
+  [[ $(count "SELECT count(*) FROM pg_stat_activity WHERE $here AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM clients%'") != 0 ]] && break
+  sleep 0.1
+done
+count "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE $here AND application_name = 'hold_token'" >/dev/null
+wait "$hold" || true
+wait "$request"
+wait "$deleter"
+[[ $(cat "$work/race.status") == 200 ]]
+t_race=$(jq -er .access_token "$work/race.json")
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+DROP TRIGGER hold_token ON access_tokens;
+DROP FUNCTION hold_token();
+SQL
+[[ $(count "SELECT count(*) FROM access_tokens WHERE audience='$race'") == 0 ]]
+check 200 '. == {"active":false}' introspect -u "rs5:$rs5" -d "token=$t_race"
+# The audience is still registered by rs5, so tokens issued after the deletion are valid.
+t_after=$(issue caller "$caller" "$race")
+check 200 '.active and .aud == "'"$race"'"' introspect -u "rs5:$rs5" -d "token=$t_after"
 kill "$pid"; wait "$pid" || true
 pid=
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
