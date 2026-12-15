@@ -213,6 +213,59 @@ if "$work/auvrel" rotate-secret missing-client >"$work/cli.out" 2>&1; then
   exit 1
 fi
 grep -q 'unknown client' "$work/cli.out"
+shared=https://shared.example/mcp
+rs1=$("$work/auvrel" create-client rs1 "$shared")
+rs2=$("$work/auvrel" create-client rs2 "$shared")
+rs3=$("$work/auvrel" create-client rs3 https://third.example/mcp)
+caller=$("$work/auvrel" create-client caller)
+plain=$("$work/auvrel" create-client plain)
+issue() {
+  check 200 '.token_type == "Bearer"' token -u "$1:$2" -d grant_type=client_credentials ${3:+--data-urlencode "resource=$3"}
+  jq -er .access_token "$work/response"
+}
+t_shared=$(issue caller "$caller" "$shared")
+t_third=$(issue caller "$caller" https://third.example/mcp)
+t_none=$(issue caller "$caller")
+t_plain=$(issue plain "$plain" "$shared")
+check 200 '.active and .aud == "'"$shared"'"' introspect -u "rs2:$rs2" -d "token=$t_shared"
+check 200 '.active and .aud == "https://third.example/mcp"' introspect -u "rs3:$rs3" -d "token=$t_third"
+count() { psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -tA -c "$1"; }
+# Deleting a client without a resource (NULL audience) removes only its own tokens.
+"$work/auvrel" delete-client plain
+check 200 '. == {"active":false}' introspect -u "rs2:$rs2" -d "token=$t_plain"
+check 200 '.active' introspect -u "rs2:$rs2" -d "token=$t_shared"
+check 200 '.active' introspect -u "rs3:$rs3" -d "token=$t_third"
+check 200 '.active and (has("aud") | not)' introspect -u "caller:$caller" -d "token=$t_none"
+# A failure after the tokens are deleted leaves both the client and its tokens in place.
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+CREATE FUNCTION refuse_client_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$;
+CREATE TRIGGER refuse_client_delete BEFORE DELETE ON clients FOR EACH ROW EXECUTE FUNCTION refuse_client_delete();
+SQL
+if "$work/auvrel" delete-client rs1 >"$work/cli.out" 2>&1; then
+  echo 'delete-client succeeded although the client delete failed' >&2
+  exit 1
+fi
+grep -q 'delete refused' "$work/cli.out"
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+DROP TRIGGER refuse_client_delete ON clients;
+DROP FUNCTION refuse_client_delete();
+SQL
+[[ $(count "SELECT count(*) FROM clients WHERE id='rs1'") == 1 ]]
+[[ $(count "SELECT count(*) FROM access_tokens WHERE audience='$shared'") == 1 ]]
+check 200 '.active' introspect -u "rs2:$rs2" -d "token=$t_shared"
+# Deleting a resource server revokes every token for its audience, whoever holds it or asks.
+"$work/auvrel" delete-client rs1
+check 401 '.error == "invalid_client"' token -u "rs1:$rs1" -d grant_type=client_credentials
+check 200 '. == {"active":false}' introspect -u "rs2:$rs2" -d "token=$t_shared"
+check 200 '. == {"active":false}' introspect -u "caller:$caller" -d "token=$t_shared"
+[[ $(count "SELECT count(*) FROM access_tokens WHERE audience='$shared'") == 0 ]]
+check 200 '.active' introspect -u "rs3:$rs3" -d "token=$t_third"
+check 200 '.active and (has("aud") | not)' introspect -u "caller:$caller" -d "token=$t_none"
+# A resource server created later with the same audience does not accept the old token.
+rs1b=$("$work/auvrel" create-client rs1 "$shared")
+check 200 '. == {"active":false}' introspect -u "rs1:$rs1b" -d "token=$t_shared"
+t_new=$(issue caller "$caller" "$shared")
+check 200 '.active and .aud == "'"$shared"'"' introspect -u "rs1:$rs1b" -d "token=$t_new"
 kill "$pid"; wait "$pid" || true
 pid=
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
